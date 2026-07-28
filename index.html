@@ -1086,16 +1086,20 @@ const STATE = {
 };
 
 // ========== AUDIO ENGINE ==========
-// Multi-layer audio: Google TTS (primary) → Web Speech API (fallback) → tones only
+// Simple, bulletproof: Web Speech API primary + Google TTS fallback
 const AudioEngine = {
   ctx: null,
   _cachedVoice: null,
-  _voicesLoaded: false,
-  _chromeWorkaroundTimer: null,
-  _audioCache: {},
-  _pendingAudio: null,
-  _method: 'detecting', // 'gtts', 'speech', 'tones', 'detecting'
-  _onReady: null,
+  _unlocked: false,
+  _gttsCache: {},
+  _log: [],
+
+  log(msg) {
+    this._log.push(msg);
+    if (this._log.length > 20) this._log.shift();
+    const el = document.getElementById('audioStatus');
+    if (el) { el.textContent = msg; el.classList.add('show'); }
+  },
 
   getCtx() {
     if (!this.ctx) {
@@ -1108,242 +1112,190 @@ const AudioEngine = {
     if (this.ctx && this.ctx.state === 'suspended') {
       this.ctx.resume();
     }
-    // Also try to resume speechSynthesis
     if (window.speechSynthesis && window.speechSynthesis.paused) {
       window.speechSynthesis.resume();
     }
   },
 
-  // === DETECTION: find the best audio method ===
-  async detect() {
-    // Method 1: Try Google Translate TTS (most reliable, natural voice)
-    try {
-      const testUrl = this._gttsUrl('hola');
-      const audio = new Audio(testUrl);
-      audio.volume = 0.01;
-      const canPlay = await new Promise((resolve) => {
-        audio.oncanplaythrough = () => resolve(true);
-        audio.onerror = () => resolve(false);
-        setTimeout(() => resolve(false), 3000);
-      });
-      if (canPlay) {
-        this._method = 'gtts';
-        this._updateIndicator();
-        return;
-      }
-    } catch(e) {}
-
-    // Method 2: Web Speech API
+  // === UNLOCK: must be called from a user gesture ===
+  unlock() {
+    if (this._unlocked) return;
+    this._unlocked = true;
+    this.resumeCtx();
+    // Prime speechSynthesis with a silent utterance
     if (window.speechSynthesis) {
-      this._findSpanishVoice();
       try {
-        const testUtterance = new SpeechSynthesisUtterance(' ');
-        testUtterance.volume = 0;
-        testUtterance.rate = 10;
-        window.speechSynthesis.speak(testUtterance);
-        this._method = 'speech';
-        this._chromeWorkaround();
-        this._updateIndicator();
-        return;
-      } catch(e) {}
+        const u = new SpeechSynthesisUtterance(' ');
+        u.volume = 0;
+        u.rate = 10;
+        window.speechSynthesis.speak(u);
+        this.log('✅ Voz desbloqueada');
+      } catch(e) {
+        this.log('⚠️ Speech no disponible');
+      }
     }
-
-    // Method 3: Tones only
-    this._method = 'tones';
+    // Keep speechSynthesis alive (Chrome workaround)
+    if (window.speechSynthesis) {
+      setInterval(() => {
+        if (window.speechSynthesis.speaking) {
+          window.speechSynthesis.pause();
+          window.speechSynthesis.resume();
+        }
+      }, 8000);
+    }
     this._updateIndicator();
+  },
+
+  _findSpanishVoice() {
+    if (this._cachedVoice) return this._cachedVoice;
+    if (!window.speechSynthesis) return null;
+    const voices = window.speechSynthesis.getVoices();
+    this._cachedVoice = voices.find(v => v.lang === 'es-ES')
+      || voices.find(v => v.lang === 'es-MX')
+      || voices.find(v => v.lang.startsWith('es'))
+      || null;
+    return this._cachedVoice;
   },
 
   _updateIndicator() {
     const el = document.getElementById('audioIndicator');
     const statusEl = document.getElementById('audioStatus');
     if (!el) return;
-    const labels = { gtts: '🗣️', speech: '🔊', tones: '🎵', detecting: '⏳' };
-    const tooltips = {
-      gtts: 'Voz Google (activa)',
-      speech: 'Voz del navegador',
-      tones: 'Solo efectos de sonido',
-      detecting: 'Detectando audio...'
-    };
-    const statusTexts = {
-      gtts: 'Voz: Google',
-      speech: 'Voz: Navegador',
-      tones: 'Solo sonidos',
-      detecting: 'Detectando...'
-    };
-    el.textContent = labels[this._method] || '🔊';
-    el.title = tooltips[this._method] || '';
-    if (statusEl) {
-      statusEl.textContent = statusTexts[this._method] || '';
-      statusEl.classList.add('show');
-      setTimeout(() => statusEl.classList.remove('show'), 3000);
-    }
-  },
-
-  // === GOOGLE TRANSLATE TTS ===
-  _gttsUrl(text) {
-    const encoded = encodeURIComponent(text);
-    return 'https://translate.google.com/translate_tts?ie=UTF-8&tl=es&client=tw-ob&q=' + encoded;
-  },
-
-  _playGtts(text, onEnd) {
-    // Split long text into chunks (Google TTS has a ~200 char limit)
-    const chunks = this._splitText(text, 150);
-    this._playGttsChain(chunks, 0, onEnd);
-  },
-
-  _splitText(text, maxLen) {
-    if (text.length <= maxLen) return [text];
-    const chunks = [];
-    const words = text.split(' ');
-    let current = '';
-    for (const word of words) {
-      if ((current + ' ' + word).trim().length > maxLen) {
-        if (current) chunks.push(current.trim());
-        current = word;
-      } else {
-        current = (current + ' ' + word).trim();
-      }
-    }
-    if (current) chunks.push(current.trim());
-    return chunks;
-  },
-
-  _playGttsChain(chunks, index, onEnd) {
-    if (index >= chunks.length) {
-      if (onEnd) onEnd();
+    if (!this._unlocked) {
+      el.textContent = '🔇';
+      el.title = 'Haz clic para activar la voz';
+      if (statusEl) statusEl.textContent = 'Pulsa 🔇 para activar voz';
       return;
     }
-
-    const text = chunks[index];
-    const cacheKey = text.toLowerCase().trim();
-
-    // Check cache
-    if (this._audioCache[cacheKey]) {
-      const audio = this._audioCache[cacheKey].cloneNode();
-      audio.onended = () => this._playGttsChain(chunks, index + 1, onEnd);
-      audio.onerror = () => this._playGttsChain(chunks, index + 1, onEnd);
-      audio.play().catch(() => this._playGttsChain(chunks, index + 1, onEnd));
-      return;
+    if (window.speechSynthesis) {
+      const v = this._findSpanishVoice();
+      el.textContent = '🗣️';
+      el.title = v ? 'Voz activa: ' + v.name : 'Voz del navegador';
+      if (statusEl) statusEl.textContent = v ? 'Voz: ' + v.name : 'Voz del navegador';
+    } else {
+      el.textContent = '🎵';
+      el.title = 'Solo efectos de sonido';
+      if (statusEl) statusEl.textContent = 'Sin voz disponible';
     }
-
-    const url = this._gttsUrl(text);
-    const audio = new Audio(url);
-    audio.preload = 'auto';
-
-    // Cache for reuse
-    this._audioCache[cacheKey] = audio;
-
-    audio.onended = () => this._playGttsChain(chunks, index + 1, onEnd);
-    audio.onerror = () => {
-      // If Google TTS fails mid-session, fall back to speech synthesis
-      if (window.speechSynthesis) {
-        const u = new SpeechSynthesisUtterance(text);
-        u.lang = 'es-ES';
-        u.rate = 0.7;
-        u.onend = () => this._playGttsChain(chunks, index + 1, onEnd);
-        u.onerror = () => this._playGttsChain(chunks, index + 1, onEnd);
-        window.speechSynthesis.speak(u);
-      } else {
-        this._playGttsChain(chunks, index + 1, onEnd);
-      }
-    };
-
-    audio.play().catch(() => {
-      this._playGttsChain(chunks, index + 1, onEnd);
-    });
   },
 
-  // === WEB SPEECH API ===
-  _findSpanishVoice() {
-    if (this._cachedVoice) return this._cachedVoice;
-    const voices = window.speechSynthesis.getVoices();
-    this._cachedVoice = voices.find(v => v.lang === 'es-ES' && v.localService === false)
-      || voices.find(v => v.lang === 'es-ES')
-      || voices.find(v => v.lang === 'es-MX')
-      || voices.find(v => v.lang.startsWith('es'))
-      || null;
-    if (this._cachedVoice) this._voicesLoaded = true;
-    return this._cachedVoice;
-  },
-
-  _chromeWorkaround() {
-    if (this._chromeWorkaroundTimer) clearInterval(this._chromeWorkaroundTimer);
-    this._chromeWorkaroundTimer = setInterval(() => {
-      if (window.speechSynthesis && window.speechSynthesis.speaking) {
-        window.speechSynthesis.pause();
-        window.speechSynthesis.resume();
-      }
-    }, 10000);
-  },
-
-  _speakSpeech(text, rate, onEnd) {
-    if (!window.speechSynthesis) { if (onEnd) onEnd(); return; }
-    window.speechSynthesis.cancel();
-    const utterance = new SpeechSynthesisUtterance(text);
-    utterance.lang = 'es-ES';
-    utterance.rate = rate || 0.7;
-    utterance.pitch = 1.1;
-    utterance.volume = 1;
-    const voice = this._findSpanishVoice();
-    if (voice) utterance.voice = voice;
-    utterance.onend = () => { if (onEnd) onEnd(); };
-    utterance.onerror = () => { if (onEnd) onEnd(); };
-    window.speechSynthesis.speak(utterance);
-    // Chrome retry
-    setTimeout(() => {
-      if (!window.speechSynthesis.speaking) {
-        window.speechSynthesis.cancel();
-        window.speechSynthesis.speak(utterance);
-      }
-    }, 300);
-  },
-
-  // === PUBLIC API ===
+  // === CORE SPEAK: Web Speech API ===
   speak(text, rate, onEnd) {
     if (!STATE.settings.soundEnabled) { if (onEnd) onEnd(); return; }
     if (!text || !text.trim()) { if (onEnd) onEnd(); return; }
 
     this.resumeCtx();
 
-    switch (this._method) {
-      case 'gtts':
-        this._playGtts(text, onEnd);
-        break;
-      case 'speech':
-        this._speakSpeech(text, rate, onEnd);
-        break;
-      case 'tones':
-      default:
-        // Just play a tone and call onEnd
-        this.playTone(600, 0.15, 'sine');
-        if (onEnd) setTimeout(onEnd, 200);
-        break;
+    // Method 1: Google TTS (best voice quality)
+    if (this._unlocked) {
+      const played = this._tryGtts(text, onEnd);
+      if (played) return;
+    }
+
+    // Method 2: Web Speech API (always works locally)
+    this._speakWeb(text, rate, onEnd);
+  },
+
+  _tryGtts(text, onEnd) {
+    try {
+      const key = text.toLowerCase().trim();
+      const url = 'https://translate.google.com/translate_tts?ie=UTF-8&tl=es&client=tw-ob&q=' + encodeURIComponent(text);
+
+      if (this._gttsCache[key]) {
+        const a = this._gttsCache[key].cloneNode();
+        a.onended = () => { if (onEnd) onEnd(); };
+        a.onerror = () => { this._speakWeb(text, null, onEnd); };
+        a.play().catch(() => { this._speakWeb(text, null, onEnd); });
+        return true;
+      }
+
+      const audio = new Audio();
+      audio.preload = 'auto';
+      audio.src = url;
+      this._gttsCache[key] = audio;
+
+      let fallbackTimer = setTimeout(() => {
+        // Google TTS taking too long → use Web Speech
+        this._speakWeb(text, null, onEnd);
+      }, 4000);
+
+      audio.oncanplaythrough = () => {
+        clearTimeout(fallbackTimer);
+        audio.onended = () => { if (onEnd) onEnd(); };
+        audio.onerror = () => { this._speakWeb(text, null, onEnd); };
+        audio.play().catch(() => { this._speakWeb(text, null, onEnd); });
+      };
+      audio.onerror = () => {
+        clearTimeout(fallbackTimer);
+        this._speakWeb(text, null, onEnd);
+      };
+      audio.load();
+      return true;
+    } catch(e) {
+      return false;
     }
   },
 
-  speakLetter(letter, contextWord, onEnd) {
-    const LETTER_CONTEXT = {
-      'A': 'A de avión', 'B': 'B de burro', 'C': 'C de casa',
-      'D': 'D de diente', 'E': 'E de elefante', 'F': 'F de flor',
-      'G': 'G de gato', 'H': 'H de helado', 'I': 'I de iglesia',
-      'J': 'J de jirafa', 'K': 'K de kiosco', 'L': 'L de luna',
-      'M': 'M de manzana', 'N': 'N de naranja', 'Ñ': 'Ñ de niña',
-      'O': 'O de oso', 'P': 'P de pato', 'Q': 'Q de queso',
-      'R': 'R de ratón', 'S': 'S de sol', 'T': 'T de tomate',
-      'U': 'U de uva', 'V': 'V de vaca', 'W': 'W de güisqui',
-      'X': 'X de xilófono', 'Y': 'Y de yoyo', 'Z': 'Z de zapato'
+  _speakWeb(text, rate, onEnd) {
+    if (!window.speechSynthesis) {
+      this.playTone(600, 0.2, 'sine');
+      if (onEnd) setTimeout(onEnd, 300);
+      return;
+    }
+
+    // Cancel any queued speech
+    window.speechSynthesis.cancel();
+
+    const utterance = new SpeechSynthesisUtterance(text);
+    utterance.lang = 'es-ES';
+    utterance.rate = rate || (STATE.settings.slowVoice ? 0.6 : 0.8);
+    utterance.pitch = 1.1;
+    utterance.volume = 1;
+
+    const voice = this._findSpanishVoice();
+    if (voice) utterance.voice = voice;
+
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      if (onEnd) onEnd();
     };
-    const phrase = LETTER_CONTEXT[letter.toUpperCase()] || letter;
-    this.speak(phrase, STATE.settings.slowVoice ? 0.55 : 0.7, onEnd);
+
+    utterance.onend = finish;
+    utterance.onerror = finish;
+
+    window.speechSynthesis.speak(utterance);
+
+    // Chrome bug workaround: restart if stuck
+    setTimeout(() => {
+      if (!done && !window.speechSynthesis.speaking) {
+        window.speechSynthesis.cancel();
+        window.speechSynthesis.speak(utterance);
+        setTimeout(finish, 3000);
+      }
+    }, 500);
   },
 
-  speakSyllable(syllable, onEnd) {
-    this.speak(syllable, STATE.settings.slowVoice ? 0.45 : 0.6, onEnd);
+  speakLetter(letter, contextWord, onEnd) {
+    const CTX = {
+      'A':'A de avión','B':'B de burro','C':'C de casa','D':'D de diente',
+      'E':'E de elefante','F':'F de flor','G':'G de gato','H':'H de helado',
+      'I':'I de iglesia','J':'J de jirafa','K':'K de kiosco','L':'L de luna',
+      'M':'M de manzana','N':'N de naranja','Ñ':'Ñ de niña','O':'O de oso',
+      'P':'P de pato','Q':'Q de queso','R':'R de ratón','S':'S de sol',
+      'T':'T de tomate','U':'U de uva','V':'V de vaca','W':'W de güisqui',
+      'X':'X de xilófono','Y':'Y de yoyo','Z':'Z de zapato'
+    };
+    this.speak(CTX[letter.toUpperCase()] || letter, STATE.settings.slowVoice ? 0.55 : 0.7, onEnd);
+  },
+
+  speakSyllable(syl, onEnd) {
+    this.speak(syl, STATE.settings.slowVoice ? 0.45 : 0.6, onEnd);
   },
 
   speakWord(word, onEnd) {
-    const spaced = word.split('').join(' ');
-    this.speak(spaced, STATE.settings.slowVoice ? 0.55 : 0.7, onEnd);
+    this.speak(word.split('').join(' '), STATE.settings.slowVoice ? 0.55 : 0.7, onEnd);
   },
 
   speakFullWord(word, onEnd) {
@@ -1383,44 +1335,23 @@ const AudioEngine = {
   },
 
   playCelebration() {
-    const notes = [523, 659, 784, 1047, 784, 1047];
-    notes.forEach((freq, i) => {
-      setTimeout(() => this.playTone(freq, 0.2, 'sine'), i * 120);
+    [523, 659, 784, 1047, 784, 1047].forEach((f, i) => {
+      setTimeout(() => this.playTone(f, 0.2, 'sine'), i * 120);
     });
   },
 
   playLevelUp() {
-    const notes = [392, 440, 523, 659, 784, 880, 1047];
-    notes.forEach((freq, i) => {
-      setTimeout(() => this.playTone(freq, 0.15, 'sine'), i * 100);
+    [392, 440, 523, 659, 784, 880, 1047].forEach((f, i) => {
+      setTimeout(() => this.playTone(f, 0.15, 'sine'), i * 100);
     });
   }
 };
 
-// === INIT: detect best audio method on load ===
-(function initAudio() {
-  // Start detection immediately
-  setTimeout(() => AudioEngine.detect(), 100);
-
-  // Also re-detect after voices load (some browsers load async)
-  if (window.speechSynthesis) {
-    window.speechSynthesis.onvoiceschanged = () => {
-      AudioEngine._findSpanishVoice();
-      if (AudioEngine._method === 'detecting') AudioEngine.detect();
-    };
-  }
-
-  // Retry detection every second for first 5 seconds
-  let retries = 0;
-  const retryDetect = setInterval(() => {
-    if (AudioEngine._method === 'detecting' && retries < 5) {
-      AudioEngine.detect();
-      retries++;
-    } else {
-      clearInterval(retryDetect);
-    }
-  }, 1000);
-})();
+// Load Spanish voices when available
+if (window.speechSynthesis) {
+  window.speechSynthesis.onvoiceschanged = () => AudioEngine._findSpanishVoice();
+  AudioEngine._findSpanishVoice();
+}
 
 // ========== CONFETTI ENGINE ==========
 const Confetti = {
@@ -1515,6 +1446,7 @@ function goHome() {
 }
 
 function startGame() {
+  AudioEngine.unlock();
   AudioEngine.resumeCtx();
   AudioEngine.playClick();
   initializeWordOrder();
@@ -1563,12 +1495,9 @@ function renderGame() {
     case 3: renderLevel3(body, word); break;
   }
 
-  // Auto voice
+  // Auto voice — DIRECT call (no setTimeout!) to keep user gesture context
   if (STATE.settings.autoVoice && STATE.currentLevel === 1) {
-    if (STATE.autoReadTimeout) clearTimeout(STATE.autoReadTimeout);
-    STATE.autoReadTimeout = setTimeout(() => {
-      AudioEngine.speakWord(word.word);
-    }, 600);
+    AudioEngine.speakWord(word.word);
   }
 }
 
@@ -1680,10 +1609,7 @@ function renderLevel2(body, word) {
   `;
 
   if (STATE.settings.autoVoice) {
-    if (STATE.autoReadTimeout) clearTimeout(STATE.autoReadTimeout);
-    STATE.autoReadTimeout = setTimeout(() => {
-      AudioEngine.speakWord(word.word);
-    }, 600);
+    AudioEngine.speakWord(word.word);
   }
 }
 
@@ -1812,10 +1738,7 @@ function renderLevel3(body, word) {
   `;
 
   if (STATE.settings.autoVoice) {
-    if (STATE.autoReadTimeout) clearTimeout(STATE.autoReadTimeout);
-    STATE.autoReadTimeout = setTimeout(() => {
-      AudioEngine.speakWord(word.word);
-    }, 600);
+    AudioEngine.speakWord(word.word);
   }
 }
 
@@ -1997,22 +1920,23 @@ function toggleSlowVoice() {
 }
 
 function toggleGlobalAudio() {
+  // First click: unlock audio. Subsequent: toggle sound on/off
+  if (!AudioEngine._unlocked) {
+    AudioEngine.unlock();
+    AudioEngine.playClick();
+    // Speak a test word
+    setTimeout(() => AudioEngine.speakFullWord('Hola'), 200);
+    return;
+  }
   STATE.settings.soundEnabled = !STATE.settings.soundEnabled;
   document.getElementById('soundToggle').checked = STATE.settings.soundEnabled;
   updateAudioIndicator();
-  AudioEngine.playClick();
+  if (STATE.settings.soundEnabled) AudioEngine.playClick();
   saveProgress();
 }
 
 function updateAudioIndicator() {
-  const btn = document.getElementById('audioIndicator');
-  if (!STATE.settings.soundEnabled) {
-    btn.textContent = '🔇';
-    btn.classList.add('muted');
-  } else {
-    btn.classList.remove('muted');
-    AudioEngine._updateIndicator();
-  }
+  AudioEngine._updateIndicator();
 }
 
 // ========== STATS ==========
@@ -2098,26 +2022,8 @@ function init() {
   loadProgress();
   updateAudioIndicator();
 
-  // Unlock audio on first user interaction (browser requirement)
-  function unlockAudio() {
-    AudioEngine.resumeCtx();
-    if (window.speechSynthesis) {
-      try {
-        const warmup = new SpeechSynthesisUtterance(' ');
-        warmup.volume = 0;
-        warmup.rate = 10;
-        window.speechSynthesis.speak(warmup);
-      } catch(e) {}
-    }
-    // Re-detect audio method after unlock
-    if (AudioEngine._method === 'detecting') {
-      AudioEngine.detect();
-    }
-    document.removeEventListener('click', unlockAudio);
-    document.removeEventListener('touchstart', unlockAudio);
-  }
-  document.addEventListener('click', unlockAudio, { once: false });
-  document.addEventListener('touchstart', unlockAudio, { once: false });
+  // Show audio unlock prompt
+  AudioEngine._updateIndicator();
 
   // Prevent double-tap zoom on iOS
   document.addEventListener('touchend', (e) => {
